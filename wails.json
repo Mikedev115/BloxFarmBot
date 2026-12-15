@@ -1,0 +1,14 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "BloxFarmBot",
+  "outputfilename": "BloxFarmBot",
+  "frontend:dir": "frontend",
+  "frontend:install": "",
+  "frontend:build": "",
+  "assetdir": "frontend/dist",
+  "wailsjsdir": "frontend",
+  "info": {
+    "productName": "BloxFarmBot",
+    "productVersion": "2.1.0"
+  }
+}

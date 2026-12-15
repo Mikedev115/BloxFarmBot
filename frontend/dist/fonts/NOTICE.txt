@@ -1,0 +1,7 @@
+Fonts bundled with BloxFarmBot (same families the Aetox app uses):
+
+- Inter Variable (Latin)        (c) The Inter Project Authors          https://rsms.me/inter/
+- Noto Sans Thai Variable (Thai) (c) The Noto Project Authors          https://fonts.google.com/noto
+
+Both are licensed under the SIL Open Font License 1.1 — https://openfontlicense.org
+They may be used, bundled and redistributed freely, as long as this notice stays with them.

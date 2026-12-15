@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+ipc.key
+
+# Go / Wails build output
+build/bin/
+frontend/wailsjs/
+*.exe
+*.prof
+
+# Local evidence / capture output (not part of the project)
+.verify/
+.aetox-attachments/
+code/
