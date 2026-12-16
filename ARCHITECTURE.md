@@ -29,6 +29,7 @@
 | `internal/engine` | Scheduler (หลาย job, 1 thread), Pacer, Clock จริง/เสมือน, Hotkeys, SimOS, dry-run |
 | `internal/overlay` | กรอบ + ป้ายสถานะ + ลูกศร/เคอร์เซอร์ของบอทรอบหน้าต่างเป้าหมายที่กำลังทำงาน — แสดงเฉพาะตอนหน้าต่างเป้าหมายเป็นหน้าต่างที่อยู่หน้าสุด (เช็ค 2 Hz; ไม่มี HUD/วงกระเพื่อม/อนิเมชัน) |
 | `internal/tray` | ไอคอนถาดระบบ + ซ่อนหน้าต่างลงถาดเมื่อกดปิด (X) — เมนู เปิด BloxFarmBot / หยุดทั้งหมด / ปิดโปรแกรม |
+| `internal/update` | ตรวจ GitHub Releases (repo public) + ดาวน์โหลด/ตรวจ sha256/MZ + ตัวช่วย `--apply-update` สลับไฟล์ exe ตัวเอง (ดูหัวข้อ “อัปเดตในตัว”) |
 | `internal/config` | อ่าน/เขียน settings.json แบบ atomic + `.bak` |
 
 ## Scheduler (หัวใจของการรันหลายโปรแกรม)
@@ -58,6 +59,12 @@
 | **เมาส์ข้ามจอ** | ลากแบบคนข้ามจอ ~0.6 วิ/ครั้ง ทำให้สลับโปรแกรมช้า | `Jump` เมื่อเมาส์มาจากนอกหน้าต่างเป้าหมาย |
 
 ผลล่าสุด (2 โปรแกรมบน 2 จอ, ทดสอบด้วยหน้าต่างทดสอบ): ~2.3 คลิก/วิต่องาน (แบ่งเท่ากัน), CPU รวมแอป+WebView2 ≈ 10% ของ 1 คอร์, เปิดโปรแกรม ≈ 2 วิ, หยุดใน <10 ms, F9 ปิดแอปได้
+
+## อัปเดตในตัว
+
+- ปุ่มในหน้าตั้งค่า → `App.CheckUpdate()` → `update.Client.Check`: `GET https://api.github.com/repos/Mikedev115/BloxFarmBot/releases/latest`, เทียบเลขรุ่นกับ `appVersion` (`const` ใน `app.go` ต้องตรงกับ `productVersion` ใน `wails.json`)
+- `App.InstallUpdate()` → `update.Client.Prepare`: ดาวน์โหลด `BloxFarmBot.exe` + `BloxFarmBot.exe.sha256` เข้า `%APPDATA%\BloxFarmBot\update`, ตรวจขนาด + sha256 + หัวไฟล์ `MZ` (ล้มเหลว = ลบไฟล์ทิ้ง ไม่แตะ exe เดิม) → `update.LaunchHelper` เปิด `BloxFarmBot.exe --apply-update <new> <pid>` (ไม่ผ่าน mutex/Wails) → App ปิดตัว → helper `Apply` รอ PID จบ, เปลี่ยน exe เดิมเป็น `.old`, ย้ายไฟล์ใหม่เข้าที่ (ข้ามไดรฟ์ได้ด้วย copy+remove), เปิด exe ใหม่; ล้มเหลว = rollback + เปิดรุ่นเดิม + MessageBox/log `logs\update-error.txt`; `.old` ถูกล้างด้วย `CleanOld` ตอนเริ่มโปรแกรมถัดไป
+- เทสต์: `internal/update/update_test.go` (เทียบรุ่น, Check, Prepare ดาวน์โหลด/ตรวจ sha256/MZ, Apply swap/rollback) + `apply_windows_test.go`
 
 ## จุดพังที่รู้
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"image/png"
 	"os"
@@ -22,8 +23,12 @@ import (
 	"bloxfarmbot/internal/model"
 	"bloxfarmbot/internal/overlay"
 	"bloxfarmbot/internal/tray"
+	"bloxfarmbot/internal/update"
 	"bloxfarmbot/internal/winapi"
 )
+
+// appVersion is the running build's version; keep it in sync with wails.json productVersion.
+const appVersion = "2.2.0"
 
 // App is the Go side of the UI. Every exported method is callable from JavaScript (window.go.main.App.*).
 // It owns the scheduler and hotkeys; it never draws anything.
@@ -39,6 +44,8 @@ type App struct {
 	ov           *overlay.Overlay
 	tr           *tray.Tray
 	quitting     atomic.Bool
+	updateMu     sync.Mutex
+	updating     bool
 	profile      *os.File
 	emitCh       chan LogLine
 	iconMu       sync.Mutex
@@ -116,6 +123,16 @@ type DryRunDTO struct {
 	Lines   []string `json:"lines"`
 	Summary []string `json:"summary"`
 	Error   string   `json:"error"`
+}
+
+// UpdateDTO is the in-app updater's state after checking GitHub Releases.
+type UpdateDTO struct {
+	Current   string `json:"current"`
+	Latest    string `json:"latest"`
+	Available bool   `json:"available"`
+	Notes     string `json:"notes"`
+	Size      int64  `json:"size"`
+	Error     string `json:"error"`
 }
 
 func NewApp() *App {
@@ -546,6 +563,62 @@ func (a *App) Logs() []LogLine {
 func (a *App) Quit() {
 	a.quitting.Store(true)
 	wruntime.Quit(a.ctx)
+}
+
+// ---------------------------------------------------------------- in-app update (GitHub Releases)
+
+// AppVersion returns the running build's version.
+func (a *App) AppVersion() string { return appVersion }
+
+// CheckUpdate asks GitHub for the newest public release and compares it with AppVersion.
+func (a *App) CheckUpdate() UpdateDTO {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	r := (&update.Client{}).Check(ctx, appVersion)
+	return UpdateDTO{Current: r.Current, Latest: r.Latest, Available: r.Available, Notes: r.Notes, Size: r.Size, Error: r.Error}
+}
+
+// InstallUpdate downloads the newest release, verifies its sha256, hands over to the --apply-update helper and quits
+// so the helper can swap the executable and start the new build. Returns "" when that is under way, else the reason.
+func (a *App) InstallUpdate() string {
+	a.updateMu.Lock()
+	if a.updating {
+		a.updateMu.Unlock()
+		return "กำลังอัปเดตอยู่แล้ว"
+	}
+	a.updating = true
+	a.updateMu.Unlock()
+	fail := func(msg string) string {
+		a.updateMu.Lock()
+		a.updating = false
+		a.updateMu.Unlock()
+		a.log(msg)
+		return msg
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	dl, err := (&update.Client{}).Prepare(ctx, appVersion, update.Dir(config.Dir()))
+	cancel()
+	if err != nil {
+		if errors.Is(err, update.ErrUpToDate) {
+			return fail("เป็นเวอร์ชันล่าสุดแล้ว (v" + appVersion + ")")
+		}
+		return fail(err.Error())
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return fail("หา path ของโปรแกรมไม่พบ: " + err.Error())
+	}
+	if err := update.LaunchHelper(exe, dl.Path, os.Getpid()); err != nil {
+		return fail("เริ่มตัวช่วยอัปเดตไม่ได้: " + err.Error())
+	}
+	a.log("กำลังอัปเดตเป็น v" + dl.Version + " — จะปิดแล้วเปิดโปรแกรมใหม่")
+	go func() {
+		time.Sleep(250 * time.Millisecond) // let the call return so the page can show "กำลังรีสตาร์ต"
+		a.sched.Stop()
+		a.quitting.Store(true)
+		wruntime.Quit(a.ctx)
+	}()
+	return ""
 }
 
 // ---------------------------------------------------------------- screen / windows

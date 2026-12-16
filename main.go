@@ -3,11 +3,15 @@ package main
 import (
 	"embed"
 	"log"
+	"os"
+	"strconv"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
+
+	"bloxfarmbot/internal/update"
 )
 
 // The UI is plain HTML/CSS/JS served straight from this folder — no Node, no bundler, no build step.
@@ -16,6 +20,16 @@ import (
 var assets embed.FS
 
 func main() {
+	// Update helper: the detached copy of the old exe that swaps in the verified download after this process exits.
+	if len(os.Args) == 4 && os.Args[1] == "--apply-update" {
+		if pid, err := strconv.Atoi(os.Args[3]); err == nil && pid > 0 {
+			update.RunHelper(os.Args[2], pid)
+			return
+		}
+	}
+	if exe, err := os.Executable(); err == nil {
+		update.CleanOld(exe)
+	}
 	app := NewApp()
 	err := wails.Run(&options.App{
 		Title:            "BloxFarmBot",

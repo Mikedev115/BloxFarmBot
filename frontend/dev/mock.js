@@ -120,6 +120,17 @@ window.go = { main: { App: {
     }) };
   },
   Logs: async () => structuredClone(logs),
+  AppVersion: async () => '2.2.0',
+  CheckUpdate: async () => {
+    const q = new URLSearchParams(location.search).get('update');
+    if (q === 'err') return { current: '2.2.0', latest: '', available: false, notes: '', size: 0, error: 'ติดต่อ GitHub ไม่ได้: mock network error' };
+    if (q === 'new' || q === 'fail') return { current: '2.2.0', latest: '2.2.1', available: true, notes: 'ทำงานตอนอยู่โปรแกรมอื่น, ปุ่มอัปเดตในตัว', size: 13698560, error: '' };
+    return { current: '2.2.0', latest: '2.2.0', available: false, notes: '', size: 0, error: '' };
+  },
+  InstallUpdate: async () => {
+    await new Promise((r) => setTimeout(r, 600));
+    return new URLSearchParams(location.search).get('update') === 'fail' ? 'mock: อัปเดตไม่สำเร็จ' : '';
+  },
   Quit: async () => {},
   // dev aid: open the page with ?stream=<MJPEG url> (see BFB_DEBUG_STREAM in stream.go) to see a real live preview
   StreamInfo: async () => {

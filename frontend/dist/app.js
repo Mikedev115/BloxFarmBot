@@ -154,6 +154,7 @@ let errors = [];
 let preview = null, infoTimer = 0; // preview = live-stream info of the selected job (StreamInfo)
 let winQuery = '', logs = [], logQuery = '';
 let saveTimer = null, dirty = false;
+let appVersion = '', updState = 'idle', updInfo = null, updErr = '';
 const series = {};            // job id -> recent real clicks/s (for the live graph)
 const unitOf = {};            // job id -> unit key chosen for the interval editor
 
@@ -870,6 +871,62 @@ function fillLogs() {
   if (atEnd) box.scrollTop = box.scrollHeight;
 }
 
+// ------------------------------------------------------------------ in-app update (GitHub Releases)
+const updateBytes = (n) => (n >= 1048576 ? trim(n / 1048576) + ' MB' : n >= 1024 ? trim(n / 1024) + ' KB' : `${n} B`);
+async function checkUpdate() {
+  updState = 'checking'; updErr = ''; renderPage();
+  let info = null;
+  try { info = await api.CheckUpdate(); } catch (e) { updErr = String((e && e.message) || e); }
+  if (info && info.error) updErr = info.error;
+  updInfo = info && !info.error ? info : null;
+  updState = updErr ? 'error' : info && info.available ? 'available' : 'latest';
+  renderPage();
+}
+async function installUpdate() {
+  if (updState === 'downloading') return;
+  updState = 'downloading'; updErr = ''; renderPage();
+  await new Promise((r) => setTimeout(r, 30)); // let the button paint "กำลังดาวน์โหลด…" before the blocking call
+  await saveNow();
+  let err = '';
+  try { err = await api.InstallUpdate(); } catch (e) { err = String((e && e.message) || e); }
+  if (err) { updErr = err; updState = 'error'; renderPage(); toast(err, 'bad'); return; }
+  updState = 'restarting'; renderPage();
+}
+function updateCard() {
+  const cur = appVersion || '—', info = updInfo;
+  const left = [], right = [];
+  if (updState === 'idle') {
+    left.push(h('div', {}, 'ตรวจหาอัปเดตจาก GitHub Releases'));
+    left.push(h('div', { class: 'faint', style: { 'font-size': '12.5px' } }, 'ดาวน์โหลด ตรวจ sha256 แล้วเปิดโปรแกรมใหม่ให้เอง'));
+    right.push(h('button', { class: 'btn sm', onclick: checkUpdate }, icon('refresh'), 'ตรวจหาอัปเดต'));
+  } else if (updState === 'checking') {
+    left.push(h('div', {}, 'กำลังตรวจสอบ GitHub Releases…'));
+    right.push(h('button', { class: 'btn sm', disabled: true }, icon('refresh'), 'กำลังตรวจสอบ…'));
+  } else if (updState === 'latest') {
+    left.push(h('span', { class: 'status ok' }, `เป็นเวอร์ชันล่าสุดแล้ว · v${info ? info.latest : cur}`));
+    right.push(h('button', { class: 'btn sm', onclick: checkUpdate }, icon('refresh'), 'ตรวจอีกครั้ง'));
+  } else if (updState === 'available') {
+    const sz = info && info.size ? ` · ${updateBytes(info.size)}` : '';
+    left.push(h('span', { class: 'status warn' }, `มีเวอร์ชันใหม่ v${info.latest}${sz}`));
+    if (info.notes) left.push(h('div', { class: 'faint', style: { 'font-size': '12.5px', 'white-space': 'pre-line', 'max-height': '84px', overflow: 'auto', 'line-height': '1.55' } }, info.notes));
+    right.push(h('button', { class: 'btn sm', onclick: checkUpdate }, 'ตรวจอีกครั้ง'));
+    right.push(h('button', { class: 'btn accent sm', onclick: installUpdate }, icon('bolt'), `อัปเดตเป็น v${info.latest}`));
+  } else if (updState === 'downloading') {
+    left.push(h('div', {}, `กำลังดาวน์โหลด v${info ? info.latest : ''} และตรวจสอบไฟล์…`));
+    right.push(h('button', { class: 'btn sm', disabled: true }, icon('refresh'), 'กำลังดาวน์โหลด…'));
+  } else if (updState === 'restarting') {
+    left.push(h('span', { class: 'status ok' }, 'ดาวน์โหลดและตรวจสอบแล้ว — กำลังปิดแล้วเปิดโปรแกรมใหม่…'));
+    right.push(h('button', { class: 'btn sm', disabled: true }, 'กำลังรีสตาร์ต…'));
+  } else {
+    left.push(h('div', { class: 'note', style: { margin: 0, 'white-space': 'pre-line', 'overflow-wrap': 'anywhere' } }, updErr || 'อัปเดตไม่สำเร็จ'));
+    right.push(h('button', { class: 'btn sm', onclick: checkUpdate }, icon('refresh'), 'ลองใหม่'));
+  }
+  return h('div', { class: 'card' },
+    h('h5', {}, 'อัปเดต · Update', h('span', { class: 'faint', style: { 'letter-spacing': 0, 'text-transform': 'none', 'font-weight': 400 } }, `v${cur}`)),
+    h('div', { class: 'line' }, h('div', { style: { display: 'grid', gap: '6px', 'min-width': '0' } }, ...left),
+      h('div', { class: 'row', style: { gap: '8px' } }, ...right)));
+}
+
 // ------------------------------------------------------------------ page: settings
 function pageSettings() {
   return [
@@ -882,6 +939,7 @@ function pageSettings() {
       h('div', { class: 'line' }, h('span', {}, 'กรอบรอบหน้าต่างเป้าหมายตอนทำงาน'), switchEl(S.overlayHud, (v) => { S.overlayHud = v; touch(); }))),
     h('div', { class: 'card' }, h('h5', {}, 'Theme · ธีม'),
       seg([['dark', 'Midnight'], ['light', 'Mist'], ['auto', 'ตามระบบ']], S.theme, (v) => { S.theme = v; applyTheme(); touch(); renderSide(); renderPage(); })),
+    updateCard(),
   ];
 }
 
@@ -922,7 +980,7 @@ function onPick(p) {
 
 async function init() {
   S = await api.GetSettings();
-  [monitors, windows, logs] = await Promise.all([api.Monitors(), api.ListWindows(), api.Logs()]);
+  [appVersion, monitors, windows, logs] = await Promise.all([api.AppVersion(), api.Monitors(), api.ListWindows(), api.Logs()]);
   logs = logs || [];
   selId = S.jobs[0]?.id;
   applyTheme();
