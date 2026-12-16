@@ -32,7 +32,7 @@ Consequences (shown in the UI, not hidden):
 * CPS is shared: two jobs at 10/s each need ~20/s of one input device. Each job shows its **real** rate and a "late" counter.
 * `hold` steps (e.g. hold W) cannot overlap with another job. Rule: a job with `hold` may only run if it is the only enabled job; otherwise validation says so.
 * Guard stays strict: nothing is sent unless the intended window is foreground at that moment.
-* **Never fight the user**: if the foreground window is not one of our targets, all jobs wait (we only switch *between our own targets*, never pull focus from an unrelated app).
+* **Work while the user is elsewhere** (2026-12-16): a round that comes due borrows focus (summons the target window), runs, then hands focus back to the window the user had in front; a minimized target goes back to the taskbar. If the user switches away mid-round, the round stops.
 
 Later option (not in v2.0): **background input** via `PostMessage` per target, for classic apps that accept it. Roblox and most games ignore it, so it is off by default and clearly labelled.
 

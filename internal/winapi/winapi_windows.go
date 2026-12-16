@@ -75,6 +75,7 @@ const (
 	wsExToolWindow, wsExAppWindow         = 0x80, 0x40000
 	gwOwner                               = 4
 	swRestore                             = 9
+	swMinimize                            = 6
 	dwmaCloaked                           = 14
 	processQueryLimited                   = 0x1000
 	vkMenu                                = 0x12
@@ -428,6 +429,15 @@ func ClientRect(hwnd uintptr) (Rect, bool) {
 		return Rect{}, false
 	}
 	return Rect{int(origin.x), int(origin.y), int(origin.x) + int(cr.right), int(origin.y) + int(cr.bottom)}, true
+}
+
+// Minimize sends hwnd back to the taskbar (used after a round that borrowed a minimized target window).
+func Minimize(hwnd uintptr) bool {
+	if hwnd == 0 || !IsWindow(hwnd) {
+		return false
+	}
+	pShowWindow.Call(hwnd, swMinimize)
+	return IsMinimized(hwnd)
 }
 
 // Activate brings hwnd to the foreground and reports whether it got there.

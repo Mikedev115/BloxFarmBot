@@ -465,7 +465,7 @@ func (s *state) tick() {
 			}
 		}
 		t := int32(math.Round(edgeThick * s.scale))
-		col := v.Color // job colour = working (also while waiting between clicks); amber = waiting for the target to be in front
+		col := v.Color // job colour = working (also while waiting between clicks); amber = waiting for the target window
 		if v.State == "waiting_window" {
 			col = waitColor
 		}

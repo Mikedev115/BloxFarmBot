@@ -22,7 +22,6 @@ const (
 	StateWaiting = "waiting_window"
 
 	resolveEvery = 2 * time.Second       // re-find the target window (it may have moved / been recreated)
-	focusGrace   = 3 * time.Second       // after Start we may pull focus once from our own window
 	settle       = 30 * time.Millisecond // let a freshly focused window start accepting input
 	lateAfter    = 50 * time.Millisecond
 )
@@ -62,7 +61,8 @@ type JobStat struct {
 	// (stopped / disabled). While waiting for a window it is the short retry delay, so the UI
 	// should only show it as a countdown when State == StateRunning.
 	NextInMs int64
-	// WaitReason says why a waiting job waits ("" unless State == StateWaiting), e.g. who is in front of the target.
+	// WaitReason says why a waiting job waits ("" unless State == StateWaiting), e.g. the target window is missing
+	// or refuses focus.
 	WaitReason string
 }
 
@@ -130,7 +130,6 @@ type Scheduler struct {
 	stopCh     chan struct{}
 	stopClosed bool
 	done       chan struct{}
-	grace      time.Time
 	kick       chan struct{}
 
 	heldKeys    map[int]bool
@@ -318,7 +317,6 @@ func (s *Scheduler) startJobsLocked(now time.Time) error {
 func (s *Scheduler) setupLoopLocked(now time.Time) (stop chan struct{}, done chan struct{}) {
 	s.stopCh, s.stopClosed = make(chan struct{}), false
 	s.done = make(chan struct{})
-	s.grace = now.Add(focusGrace)
 	s.running = true
 	return s.stopCh, s.done
 }
@@ -671,7 +669,15 @@ func (s *Scheduler) waiting(j *jobState, retry time.Duration, why string) {
 	s.retryIn(j, retry)
 }
 
-// service runs one round of j if its target is (or can safely be made) the foreground window.
+// borrowFocus tracks a focus switch the scheduler made for one round: afterwards focus goes back to the window the
+// user had in front, and a target that was minimized goes back to the taskbar.
+type borrowFocus struct {
+	target    uintptr
+	from      uintptr // foreground window before the borrow (0 = none / not borrowed)
+	minimized bool    // the target was minimized before the round
+}
+
+// service runs one round of j. If the target is not in front, the round summons it and then hands focus back.
 func (s *Scheduler) service(j *jobState, stop <-chan struct{}) {
 	s.mu.Lock()
 	job := j.job
@@ -682,35 +688,36 @@ func (s *Scheduler) service(j *jobState, stop <-chan struct{}) {
 	}
 	guarded := !job.Unguarded
 	switched := false
+	var borrow borrowFocus
 	if guarded {
 		if !s.ensureTarget(j, job) {
 			s.waiting(j, 500*time.Millisecond, "ไม่พบหน้าต่างเป้าหมาย "+job.Target.String())
 			return
 		}
 		hwnd := s.hwndOf(j)
-		// Policy (owner's decision, 2026-12-16): work in the background without disturbing the user. An unrelated
-		// app in front means wait; focus moves only between our own active targets, or once from our own app window
-		// within focusGrace after a run starts. Focus first, then click — the same for mouse and touch jobs.
+		// Policy (owner's decision, 2026-12-16): work on its own while the user is in another program. A due round
+		// summons the target window, runs, then hands focus back to the window the user was using (and puts the
+		// target back on the taskbar if it was minimized). If the user switches away mid-round, runRound aborts and
+		// returnFocus leaves the user's new window alone.
 		fg := s.os.ForegroundHWND()
 		minimized := s.os.IsMinimized(hwnd)
 		if fg != hwnd || minimized {
-			if !s.mayTakeFocus(fg, j) {
-				s.waiting(j, 500*time.Millisecond, s.blockedBy(fg, job))
-				return
+			borrow = borrowFocus{target: hwnd, minimized: minimized}
+			if fg != 0 && fg != hwnd {
+				borrow.from = fg
 			}
 			if !s.os.Activate(hwnd) || s.os.ForegroundHWND() != hwnd {
 				s.waiting(j, 250*time.Millisecond, "ดึงหน้าต่างเป้าหมายขึ้นมาไม่ได้")
 				return
 			}
-			s.mu.Lock()
-			s.grace = time.Time{}
-			s.mu.Unlock()
 			switched = true
 			if !s.clock.Sleep(settle, stop) {
+				s.returnFocus(borrow)
 				return
 			}
 		}
 		if r, ok := s.os.ClientRect(hwnd); !ok || r.W() <= 0 || r.H() <= 0 {
+			s.returnFocus(borrow)
 			s.waiting(j, 500*time.Millisecond, "หน้าต่างเป้าหมายไม่มีพื้นที่ให้คลิก")
 			return
 		}
@@ -718,8 +725,25 @@ func (s *Scheduler) service(j *jobState, stop <-chan struct{}) {
 	s.beginRound(j, switched)
 
 	completed := s.runRound(j, job, stop)
+	s.returnFocus(borrow)
 
 	s.afterRound(j, job, completed)
+}
+
+// returnFocus ends a focus borrow: only if the target still holds the foreground (the user did not switch elsewhere
+// during the round), put a minimized target back on the taskbar and give its previous window the focus back.
+func (s *Scheduler) returnFocus(b borrowFocus) {
+	if b.target == 0 || s.os.ForegroundHWND() != b.target {
+		return
+	}
+	if b.minimized {
+		s.os.Minimize(b.target)
+	}
+	if b.from != 0 && b.from != b.target && s.os.IsWindow(b.from) {
+		if !s.os.Activate(b.from) {
+			s.logf("คืนโฟกัสหน้าต่างเดิมไม่สำเร็จ (hwnd %d)", b.from)
+		}
+	}
 }
 
 // beginRound marks the job running (resyncing after a wait) and counts a late start.
@@ -818,22 +842,6 @@ func (s *Scheduler) serviceADB(j *jobState, job model.Job, stop <-chan struct{})
 	s.afterRound(j, job, completed)
 }
 
-// blockedBy says, in one line, who is in front of the target and what to do about it.
-func (s *Scheduler) blockedBy(fgHWND uintptr, job model.Job) string {
-	fg := s.os.Foreground()
-	if fgHWND == 0 || fg.HWND == 0 {
-		return "ไม่มีหน้าต่างไหนอยู่หน้าสุด — คลิกที่ " + job.Target.String() + " ให้ขึ้นหน้าสุด"
-	}
-	if fg.PID == s.os.OwnPID() {
-		return "หน้าต่างบอทอยู่หน้าสุด — บอทไม่แย่งโฟกัส (สลับกลับมาที่เป้าหมายแล้วทำงานต่อเอง)"
-	}
-	name := fg.Program
-	if name == "" {
-		name = fg.Title
-	}
-	return name + " อยู่หน้าสุด — บอทไม่แย่งโฟกัส (สลับกลับมาที่เป้าหมายแล้วทำงานต่อเอง)"
-}
-
 // needsFocus: every guarded job (mouse or touch) works with its target in front — the scheduler takes it there.
 func needsFocus(job model.Job) bool { return !job.Unguarded }
 
@@ -844,27 +852,6 @@ func (s *Scheduler) hwndOf(j *jobState) uintptr {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return j.hwnd
-}
-
-// mayTakeFocus: we only ever move focus between OUR targets (or once, from our own window right after Start).
-// An unrelated foreground app means the user is busy elsewhere: wait, never steal.
-func (s *Scheduler) mayTakeFocus(fgHWND uintptr, j *jobState) bool {
-	if fgHWND == 0 {
-		return false
-	}
-	fg := s.os.Foreground()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if fg.PID == s.os.OwnPID() {
-		return s.clock.Now().Before(s.grace)
-	}
-	for _, id := range s.order {
-		k := s.jobs[id]
-		if k != nil && k != j && s.active[id] && k.hwnd == fgHWND {
-			return true
-		}
-	}
-	return false
 }
 
 // ensureTarget resolves (and caches) the live window for j's target.

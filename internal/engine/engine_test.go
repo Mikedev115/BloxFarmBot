@@ -246,7 +246,7 @@ func TestCursorJumpsBetweenProgramsInsteadOfGliding(t *testing.T) {
 	ev, s, _ := run(t, []model.Job{mkJob("a", "a.exe", human), mkJob("b", "b.exe", human)}, 3*time.Second, nil)
 	switches, moves := 0, 0
 	for i, e := range ev {
-		if e.Kind != "activate" {
+		if e.Kind != "activate" || e.A == int(SimOwnHWND) { // skip hand-backs to our own window
 			continue
 		}
 		switches++
@@ -360,7 +360,7 @@ func TestSameProgramTwoWindowsPickedByMonitor(t *testing.T) {
 	}
 	var activated string
 	for _, e := range sim.Snapshot() {
-		if e.Kind == "activate" {
+		if e.Kind == "activate" && e.A != int(SimOwnHWND) { // skip hand-backs to our own window
 			activated = e.S
 			if e.A != 200 {
 				t.Fatalf("job pinned to monitor 2 must use the window on monitor 2 (hwnd 200), got hwnd %d", e.A)
@@ -380,7 +380,7 @@ func TestTwoJobsNeverShareOneWindow(t *testing.T) {
 	}
 	seen := map[int]bool{}
 	for _, e := range sim.Snapshot() {
-		if e.Kind == "activate" {
+		if e.Kind == "activate" && e.A != int(SimOwnHWND) { // skip hand-backs to our own window
 			seen[e.A] = true
 		}
 	}
@@ -389,7 +389,7 @@ func TestTwoJobsNeverShareOneWindow(t *testing.T) {
 	}
 }
 
-// ------------------------------------------------------------------ focus safety
+// ------------------------------------------------------------------ focus borrowing
 
 func unrelated(sim *SimOS) {
 	sim.Wins = append(sim.Wins, SimWindow{
@@ -397,9 +397,12 @@ func unrelated(sim *SimOS) {
 		Client: winapi.Rect{L: 0, T: 0, R: 1000, B: 800}})
 }
 
-// New policy: an unrelated app in front means the job waits for the user, never steals focus.
-func TestWaitsWhenUnrelatedAppIsInFront(t *testing.T) {
-	s, sim, vc := NewSimWorld([]model.Job{mkJob("a", "a.exe", nil)}, 7)
+// An unrelated app in front when a round is due: the round summons the target window, works, and hands focus back.
+func TestBorrowsFocusFromUnrelatedAppAndHandsItBack(t *testing.T) {
+	j := mkJob("a", "a.exe", func(j *model.Job) {
+		j.Plan.Steps = []model.Step{{Kind: "click", X: model.Ptr(10), Y: model.Ptr(20)}, {Kind: "key", Key: "e"}}
+	})
+	s, sim, vc := NewSimWorld([]model.Job{j}, 7)
 	unrelated(sim)
 	sim.Fg = 999 // the user is in the browser when the job starts
 	var mid JobStat
@@ -408,22 +411,47 @@ func TestWaitsWhenUnrelatedAppIsInFront(t *testing.T) {
 		t.Fatal(err)
 	}
 	ev := sim.Snapshot()
-	if countBetween(ev, 0, 1e9, "activate") != 0 {
-		t.Fatal("must not steal focus from an unrelated app")
+	if n := countBetween(ev, 0, 2000, "down"); n == 0 {
+		t.Fatal("the job must click while another app was in front")
 	}
-	if n := countBetween(ev, 0, 1e9, "down", "move"); n != 0 {
-		t.Fatalf("no input while an unrelated app is in front, got %d", n)
+	// Focus is always handed back: a borrow is target -> work -> user's window, never two borrows in a row, and no
+	// input (click or key) is sent while the user's window holds focus.
+	cur := "browser"
+	targetActs, backActs := 0, 0
+	for _, e := range ev {
+		switch e.Kind {
+		case "activate":
+			switch e.A {
+			case 999:
+				if cur != "target" {
+					t.Fatalf("handed focus back without having borrowed it: %v", e)
+				}
+				cur, backActs = "browser", backActs+1
+			case int(SimFirstJob):
+				if cur == "target" {
+					t.Fatalf("two target activations in a row: %v", e)
+				}
+				cur, targetActs = "target", targetActs+1
+			}
+		case "down", "key_down":
+			if cur != "target" {
+				t.Fatalf("sent input while the user's app had focus: %v", e)
+			}
+		}
+	}
+	if targetActs < 4 || targetActs != backActs {
+		t.Fatalf("every summon must end with a hand-back: target activates %d, hand-backs %d", targetActs, backActs)
 	}
 	if sim.Fg != 999 {
-		t.Fatalf("foreground changed to %d", sim.Fg)
+		t.Fatalf("foreground must be handed back to the user's app, got %d", sim.Fg)
 	}
-	if mid.State != StateWaiting || !strings.Contains(mid.WaitReason, "chrome.exe") {
-		t.Fatalf("mid-run snapshot = %+v", mid)
+	if mid.State != StateRunning || mid.WaitReason != "" {
+		t.Fatalf("job must work, not wait: %+v", mid)
 	}
 }
 
-// New policy: once the user switches to an unrelated app, the job waits for them to come back.
-func TestWaitsWhenUserSwitchesToAnotherApp(t *testing.T) {
+// The user switches to another app mid-run: the job keeps doing its rounds and leaves the user's window focused.
+func TestKeepsWorkingAfterUserSwitchesToAnotherApp(t *testing.T) {
 	ev, _, sim := run(t, []model.Job{mkJob("a", "a.exe", nil)}, 2*time.Second, func(sim *SimOS, vc *VirtualClock) {
 		unrelated(sim)
 		vc.At(500*time.Millisecond, func() { sim.SetForeground(999) })
@@ -431,56 +459,70 @@ func TestWaitsWhenUserSwitchesToAnotherApp(t *testing.T) {
 	if n := countBetween(ev, 0, 500, "down"); n == 0 {
 		t.Fatal("must click while the target is in front")
 	}
-	if n := countBetween(ev, 500, 2000, "activate"); n != 0 {
-		t.Fatalf("must not steal focus back, got %d activates", n)
+	if n := countBetween(ev, 500, 2000, "down"); n == 0 {
+		t.Fatal("must keep clicking after the user switches to another app")
 	}
-	if n := countBetween(ev, 500, 2000, "down"); n != 0 {
-		t.Fatalf("must not click while the user is in another app, got %d", n)
+	if n := countBetween(ev, 500, 2000, "activate"); n == 0 {
+		t.Fatal("must summon the target window for its rounds")
 	}
 	if sim.Fg != 999 {
-		t.Fatalf("foreground changed to %d", sim.Fg)
+		t.Fatalf("foreground must be handed back to the user's app, got %d", sim.Fg)
 	}
 }
 
-// New policy: returning to our own window after the first switch makes the job wait for the user.
-func TestWaitsWhenUserGoesBackToOurWindow(t *testing.T) {
+// The user goes back to our own window: the job still works and always hands focus back to that window.
+func TestWorksAfterUserGoesBackToOurWindow(t *testing.T) {
 	ev, _, sim := run(t, []model.Job{mkJob("a", "a.exe", nil)}, 3*time.Second, func(sim *SimOS, vc *VirtualClock) {
 		vc.At(1*time.Second, func() { sim.SetForeground(SimOwnHWND) })
 	})
-	if n := countBetween(ev, 0, 3100, "activate"); n != 1 {
-		t.Fatalf("expected only the initial switch during grace, got %d", n)
-	}
-	if n := countBetween(ev, 1000, 3100, "down"); n != 0 {
-		t.Fatalf("must not click after the user went back to our window, got %d", n)
+	if n := countBetween(ev, 1000, 3000, "down"); n == 0 {
+		t.Fatal("job must keep working after the user returns to our window")
 	}
 	if sim.Fg != SimOwnHWND {
-		t.Fatalf("foreground changed to %d", sim.Fg)
+		t.Fatalf("foreground must be handed back to our window, got %d", sim.Fg)
 	}
 }
 
-// New policy: when the user returns to the target window, the job resumes without taking focus again.
-func TestResumesWhenTheUserReturns(t *testing.T) {
-	s, sim, vc := NewSimWorld([]model.Job{mkJob("a", "a.exe", nil)}, 7)
-	vc.At(300*time.Millisecond, func() { sim.SetForeground(999) })
-	vc.At(800*time.Millisecond, func() { sim.SetForeground(SimFirstJob) })
-	if err := s.RunVirtual(2 * time.Second); err != nil {
-		t.Fatal(err)
-	}
-	ev := sim.Snapshot()
-	if n := countBetween(ev, 300, 790, "down"); n != 0 {
-		t.Fatalf("must not click while the user is in another app, got %d", n)
-	}
-	if n := countBetween(ev, 0, 300, "down"); n == 0 {
-		t.Fatal("must click before the user switches away")
-	}
-	if n := countBetween(ev, 850, 2000, "down"); n == 0 {
-		t.Fatal("must resume clicking when the user returns to the target")
+// When the user is already on the target window, no focus switching happens at all.
+func TestNoFocusSwitchWhenTargetIsAlreadyInFront(t *testing.T) {
+	ev, s, sim := run(t, []model.Job{mkJob("a", "a.exe", nil)}, time.Second, func(sim *SimOS, _ *VirtualClock) {
+		sim.Fg = SimFirstJob
+	})
+	if n := len(times(ev, "activate")); n != 0 {
+		t.Fatalf("target already in front: no activate needed, got %d", n)
 	}
 	if sim.Fg != SimFirstJob {
 		t.Fatalf("foreground = %d", sim.Fg)
 	}
-	if n := countBetween(ev, 0, 2000, "activate"); n != 1 {
-		t.Fatalf("expected only the initial own-window grace activate, got %d", n)
+	if st := s.Snapshot()[0]; st.Clicks < 5 {
+		t.Fatalf("must keep clicking: %+v", st)
+	}
+}
+
+// A minimized target is restored for its round, then put back on the taskbar and the user's window gets focus back.
+func TestMinimizedTargetIsSummonedAndPutBack(t *testing.T) {
+	s, sim, _ := NewSimWorld([]model.Job{mkJob("a", "a.exe", nil)}, 7)
+	unrelated(sim)
+	sim.Fg = 999
+	sim.Minimized[SimFirstJob] = true
+	if err := s.RunVirtual(500 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	ev := sim.Snapshot()
+	if countBetween(ev, 0, 500, "restore") == 0 {
+		t.Fatal("the minimized target must be restored for the round")
+	}
+	if countBetween(ev, 0, 500, "minimize") == 0 {
+		t.Fatal("the target must go back to the taskbar after the round")
+	}
+	if countBetween(ev, 0, 500, "down") == 0 {
+		t.Fatal("the round must run while the target is summoned")
+	}
+	if !sim.IsMinimized(SimFirstJob) {
+		t.Fatal("target must end minimized again")
+	}
+	if sim.Fg != 999 {
+		t.Fatalf("focus must go back to the user's app, got %d", sim.Fg)
 	}
 }
 
@@ -824,8 +866,8 @@ func TestTouchTapsWithoutTheMousePath(t *testing.T) {
 	}
 }
 
-// New policy: another app in front means the touch job waits for the user, never activates or taps.
-func TestTouchWaitsWhenAnotherAppIsInFront(t *testing.T) {
+// Another app in front: the touch job summons the target window for its tap and hands focus back afterwards.
+func TestTouchBorrowsFocusAndHandsItBack(t *testing.T) {
 	s, sim, vc := NewSimWorld([]model.Job{touchJob("a", "a.exe", nil)}, 7)
 	sim.Wins = append(sim.Wins, SimWindow{Window: winapi.Window{HWND: 9, PID: 9, Title: "user app", Program: "other.exe"},
 		Client: winapi.Rect{L: 3000, T: 0, R: 3500, B: 500}})
@@ -837,29 +879,35 @@ func TestTouchWaitsWhenAnotherAppIsInFront(t *testing.T) {
 		t.Fatal(err)
 	}
 	ev := sim.Snapshot()
-	if len(times(ev, "tdown")) != 0 {
-		t.Fatal("must not tap while another app is in front")
+	if len(times(ev, "tdown")) == 0 {
+		t.Fatal("must tap on its round even when another app is in front")
 	}
-	if got := len(times(ev, "activate")); got != 0 || sim.Fg != 9 {
-		t.Fatalf("must not take focus: activates=%d fg=%d", got, sim.Fg)
+	if len(times(ev, "activate")) == 0 {
+		t.Fatal("must summon the target window for the round")
 	}
-	if mid.State != StateWaiting || !strings.Contains(mid.WaitReason, "other.exe") {
+	if sim.Fg != 9 {
+		t.Fatalf("focus must be handed back to the user's app, got %d", sim.Fg)
+	}
+	if mid.State != StateRunning || mid.WaitReason != "" {
 		t.Fatalf("mid-run snapshot = %+v", mid)
 	}
 }
 
-// New policy: a game covered by another app stays put; the touch job waits for the user.
-func TestTouchWaitsWhenGameIsCoveredByAnotherApp(t *testing.T) {
+// A game covered by the user's app: the round raises the target window so the tap lands on the game, then hands back.
+func TestTouchTakesOverCoveredGameForItsRound(t *testing.T) {
 	ev, _, sim := run(t, []model.Job{touchJob("a", "a.exe", nil)}, time.Second, func(sim *SimOS, _ *VirtualClock) {
 		sim.Wins = append(sim.Wins, SimWindow{Window: winapi.Window{HWND: 9, PID: 9, Title: "user app", Program: "other.exe"},
 			Client: winapi.Rect{L: 0, T: 0, R: 1200, B: 900}}) // covers the game's client area
 		sim.Fg = 9
 	})
-	if len(times(ev, "tdown")) != 0 || sim.Fg != 9 {
-		t.Fatalf("must not tap a covered game: taps=%d fg=%d", len(times(ev, "tdown")), sim.Fg)
+	if len(times(ev, "tdown")) == 0 {
+		t.Fatal("the round must summon the target and tap the game")
 	}
-	if got := len(times(ev, "activate")); got != 0 {
-		t.Fatalf("must not activate: got %d", got)
+	if n := len(times(ev, "activate")); n < 2 {
+		t.Fatalf("expected summon + hand-back activates, got %d", n)
+	}
+	if sim.Fg != 9 {
+		t.Fatalf("focus must be handed back to the user's app, got %d", sim.Fg)
 	}
 }
 
@@ -892,16 +940,20 @@ func TestTouchLiftsTheFingerWhenStopped(t *testing.T) {
 	}
 }
 
-func TestTouchJobWithKeyboardStepStillNeedsFocus(t *testing.T) {
+func TestTouchJobWithKeyboardStepNeedsTheTargetInFront(t *testing.T) {
 	j := touchJob("a", "a.exe", func(j *model.Job) {
 		j.Plan.Steps = []model.Step{{Kind: "click", X: model.Ptr(10), Y: model.Ptr(20)}, {Kind: "key", Key: "e"}}
 	})
-	ev, _, _ := run(t, []model.Job{j}, 300*time.Millisecond, nil)
+	ev, _, sim := run(t, []model.Job{j}, 300*time.Millisecond, nil)
 	if len(times(ev, "key_down")) == 0 || len(times(ev, "tdown")) == 0 {
 		t.Fatal("both the tap and the key press should happen")
 	}
-	if len(times(ev, "activate")) != 1 {
-		t.Fatalf("keys need the foreground: expected exactly one activate from our own window, got %d", len(times(ev, "activate")))
+	// Every round borrows the target (keys go to the foreground window) and hands focus back to our window.
+	if len(times(ev, "activate")) == 0 {
+		t.Fatal("must summon the target before sending keys/taps")
+	}
+	if sim.Fg != SimOwnHWND {
+		t.Fatalf("focus must be handed back to our window, got %d", sim.Fg)
 	}
 }
 

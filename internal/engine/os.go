@@ -32,6 +32,7 @@ type OS interface {
 	ClientRect(hwnd uintptr) (winapi.Rect, bool)
 	IsWindow(hwnd uintptr) bool
 	Activate(hwnd uintptr) bool
+	Minimize(hwnd uintptr) bool
 	Monitors() []winapi.Monitor
 	OwnPID() uint32
 }
@@ -57,6 +58,7 @@ func (WinOS) Foreground() winapi.Window                { return winapi.Foregroun
 func (WinOS) Windows() []winapi.Window                 { return winapi.Windows() }
 func (WinOS) ClientRect(h uintptr) (winapi.Rect, bool) { return winapi.ClientRect(h) }
 func (WinOS) IsWindow(h uintptr) bool                  { return winapi.IsWindow(h) }
+func (WinOS) Minimize(h uintptr) bool                  { return winapi.Minimize(h) }
 func (WinOS) Activate(h uintptr) bool                  { return winapi.Activate(h) }
 func (WinOS) Monitors() []winapi.Monitor               { return winapi.Monitors() }
 func (WinOS) OwnPID() uint32                           { return winapi.OwnPID() }
@@ -92,6 +94,7 @@ type SimOS struct {
 	Mons           []winapi.Monitor
 	Pid            uint32
 	NoActivate     map[uintptr]bool // windows that refuse focus
+	Minimized      map[uintptr]bool // windows sitting on the taskbar
 	Events         []Event
 	Down           map[int]int // key -> down minus up
 	Buttons        map[string]int
@@ -112,7 +115,7 @@ func NewSimOS(c Clock) *SimOS {
 	return &SimOS{
 		clock: c, start: c.Now(), Pid: 4242,
 		Mons:       []winapi.Monitor{{Index: 0, Rect: winapi.Rect{L: 0, T: 0, R: 2560, B: 1600}, Primary: true}},
-		NoActivate: map[uintptr]bool{}, Down: map[int]int{}, Buttons: map[string]int{},
+		NoActivate: map[uintptr]bool{}, Minimized: map[uintptr]bool{}, Down: map[int]int{}, Buttons: map[string]int{},
 	}
 }
 
@@ -258,9 +261,25 @@ func (o *SimOS) RootWindowAt(x, y int) uintptr {
 	}
 	return 0
 }
-func (o *SimOS) IsMinimized(uintptr) bool { return false }
-func (o *SimOS) UserButtonsDown() bool    { o.mu.Lock(); defer o.mu.Unlock(); return o.UserDown }
-func (o *SimOS) ForegroundHWND() uintptr  { o.mu.Lock(); defer o.mu.Unlock(); return o.Fg }
+func (o *SimOS) IsMinimized(h uintptr) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.Minimized[h]
+}
+func (o *SimOS) Minimize(h uintptr) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, w := range o.Wins {
+		if w.HWND == h {
+			o.Minimized[h] = true
+			o.rec("minimize", int(h), 0, w.Title)
+			return true
+		}
+	}
+	return false
+}
+func (o *SimOS) UserButtonsDown() bool   { o.mu.Lock(); defer o.mu.Unlock(); return o.UserDown }
+func (o *SimOS) ForegroundHWND() uintptr { o.mu.Lock(); defer o.mu.Unlock(); return o.Fg }
 func (o *SimOS) Foreground() winapi.Window {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -299,6 +318,10 @@ func (o *SimOS) Activate(h uintptr) bool {
 	}
 	for _, w := range o.Wins {
 		if w.HWND == h {
+			if o.Minimized[h] { // Windows restores a minimized window before it can take focus
+				delete(o.Minimized, h)
+				o.rec("restore", int(h), 0, w.Title)
+			}
 			o.Fg = h
 			o.rec("activate", int(h), 0, w.Title)
 			return true
